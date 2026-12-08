@@ -705,6 +705,11 @@ pkg_update_to_new_if_present() {
     return 0
 }
 
+# Print the packages installed from the brew-$TASK_ID repo, one per line.
+yum_list_installed_from_brew() {
+    "$YUMDNFCMD" list installed | awk '/@brew-'"${TASK_ID}"'/ {print $1}'
+}
+
 pkg_downgrade() {
     local name="$1"
     # dnf returns 1 if no downgrade available
@@ -713,7 +718,7 @@ pkg_downgrade() {
         local installed_pkgs=()
         while IFS= read -r package; do
             installed_pkgs+=("$package")
-        done < <("$YUMDNFCMD" list installed | awk '/@brew-'${TASK_ID}'/ {print $1}')
+        done < <(yum_list_installed_from_brew)
         "$YUMDNFCMD" -y downgrade "$name" "${installed_pkgs[@]}"
     else
         "$YUMDNFCMD" -y downgrade "$ALLOWERASING" "$name"
