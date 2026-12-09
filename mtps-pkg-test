@@ -234,9 +234,70 @@ EOF
     "$YUMDNFCMD" module provides "$name" || :
 }
 
+# yum 3 has no --allowerasing, so the sub-packages of a build which conflict
+# with each other (e.g. php-mysql and php-mysqlnd) cannot be installed for
+# testing one after another. Remove the installed packages which yum reported
+# as conflicting with NEVRA itself (not with its dependencies), but only those
+# built from the same source RPM as NEVRA. Any other conflict still fails.
+# Usage: yum3_remove_conflicting NEVRA YUM_LOG
+# Returns 1 if no conflicting installed package was removed, which is also
+# the case if any of the conflicts cannot be resolved this way.
+yum3_remove_conflicting() {
+    local nevra="$1" && shift
+    local cmd_log="$1" && shift
+    local tested_name tested_nvra
+    tested_name="$(from_nevra "$nevra" "name")"
+    tested_nvra="$(from_nevra "$nevra" "nvra")"
+    local srpm
+    # shellcheck disable=SC2086
+    srpm="$(${REPOQUERYCMD} --qf '%{sourcerpm}' "$nevra" 2>/dev/null | sed -n -e '1p')"
+    if [ -z "$srpm" ]; then
+        echo "Cannot find the source RPM of $nevra. Not removing conflicting packages."
+        return 1
+    fi
+    local to_remove=()
+    local unresolved=
+    local pkg_name conflicting_po installed installed_srpm
+    # yum 3 reports a conflict as: Error: NAME conflicts with [EPOCH:]NAME-VERSION-RELEASE.ARCH
+    # One of the two packages is installed, the other one must be NEVRA.
+    while read -r pkg_name conflicting_po; do
+        # rpm -q does not accept an epoch in front of the NVRA
+        conflicting_po="${conflicting_po#*:}"
+        if [[ "$pkg_name" == "$tested_name" ]] && pkg_is_present "$conflicting_po"; then
+            installed="$conflicting_po"
+        elif [[ "$conflicting_po" == "$tested_nvra" ]] && pkg_is_present "$pkg_name"; then
+            installed="$pkg_name"
+        else
+            echo "Not resolving the conflict of $pkg_name with $conflicting_po, it is not between $nevra and an installed package."
+            unresolved="yes"
+            continue
+        fi
+        installed_srpm="$(rpm -q --qf '%{SOURCERPM}\n' "$installed" | sed -n -e '1p')"
+        if [ "$installed_srpm" != "$srpm" ]; then
+            echo "Not removing $installed (built from $installed_srpm) conflicting with $nevra (built from $srpm)."
+            unresolved="yes"
+            continue
+        fi
+        to_remove+=("$installed")
+    done < <(sed -n -e 's/^Error: \([^ ]\+\) conflicts with \([^ ]\+\)$/\1 \2/p' "$cmd_log" | sort -u)
+    if [[ -n "$unresolved" || ${#to_remove[@]} -eq 0 ]]; then
+        return 1
+    fi
+    echo "$YUMDNFCMD has no --allowerasing. Removing installed packages built from $srpm"
+    echo "which conflict with $nevra: ${to_remove[*]}"
+    "$YUMDNFCMD" -y remove "${to_remove[@]}" || return 1
+}
+
 # Run yum/dnf, print output, return WARN if modular filtering hid the package.
-# Usage: yum_run_or_warn_modular NEVRA NAME yum/dnf args...
+# With --remove-conflicting on yum 3, remove conflicting packages built from
+# the same source RPM and retry once.
+# Usage: yum_run_or_warn_modular [--remove-conflicting] NEVRA NAME yum/dnf args...
 yum_run_or_warn_modular() {
+    local remove_conflicting=
+    if [ "$1" == "--remove-conflicting" ]; then
+        remove_conflicting="yes"
+        shift
+    fi
     local nevra="$1" && shift
     local name="$1" && shift
     local cmd_log
@@ -245,6 +306,12 @@ yum_run_or_warn_modular() {
     # Shebang is bash -efu (no pipefail): the pipeline status is tee's, so take
     # the yum/dnf status from PIPESTATUS[0].
     local dnf_ret=${PIPESTATUS[0]}
+    if [[ "$dnf_ret" -ne 0 && -n "$remove_conflicting" && "${YUM_VERSION:0:1}" == "3" ]] \
+        && yum3_remove_conflicting "$nevra" "$cmd_log"; then
+        echo "Retrying: $*"
+        "$@" 2>&1 | tee "$cmd_log"
+        dnf_ret=${PIPESTATUS[0]}
+    fi
     if [ "$dnf_ret" -ne 0 ]; then
         if grep -qF "filtered out by modular filtering for argument: ${name}" "$cmd_log"; then
             explain_modular_filtering "$nevra" "$name"
@@ -266,8 +333,15 @@ pkg_install_if_absent() {
         debug "${FUNCNAME[0]}: package $name is present. Not installing $nevra."
         return 0
     fi
+    # On yum 3, sub-packages left installed by the previous tests may conflict
+    # with the package under test. Only handle that when installing the package
+    # under test, not its older version (preparing the update test).
+    local remove_conflicting=
+    if [[ "$nevra" == "$NEVRA" && "${YUM_VERSION:0:1}" == "3" ]]; then
+        remove_conflicting="yes"
+    fi
     local ret=0
-    yum_run_or_warn_modular "$nevra" "$name" \
+    yum_run_or_warn_modular ${remove_conflicting:+"--remove-conflicting"} "$nevra" "$name" \
         "$YUMDNFCMD" -y install "${ALLOWERASING}" "$nevra" || ret=$?
     if [ "$ret" -eq $EXIT_CODE_WARN ]; then
         return $EXIT_CODE_WARN
