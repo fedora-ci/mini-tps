@@ -705,6 +705,30 @@ pkg_update_to_new_if_present() {
     return 0
 }
 
+# Print the packages installed from the brew-$TASK_ID repo, one per line.
+yum_list_installed_from_brew() {
+    "$YUMDNFCMD" list installed | awk '/@brew-'"${TASK_ID}"'/ {print $1}'
+}
+
+# yum 3 does not downgrade installed packages to satisfy the dependencies of
+# an older package. Sub-packages often require each other in the exact version,
+# so an older sub-package cannot be installed while the other sub-packages of
+# the tested build are installed. Downgrade them all in one transaction.
+# Usage: yum3_downgrade_brew_pkgs OLD_NEVRA
+# Returns 1 if no package from brew-$TASK_ID is installed.
+yum3_downgrade_brew_pkgs() {
+    local old_nevra="$1" && shift
+    local installed_pkgs=()
+    while IFS= read -r package; do
+        installed_pkgs+=("$package")
+    done < <(yum_list_installed_from_brew)
+    if [ ${#installed_pkgs[@]} -eq 0 ]; then
+        return 1
+    fi
+    echo "Downgrading the installed packages of the tested build to be able to install $old_nevra: ${installed_pkgs[*]}"
+    "$YUMDNFCMD" -y downgrade "${installed_pkgs[@]}" || :
+}
+
 pkg_downgrade() {
     local name="$1"
     # dnf returns 1 if no downgrade available
@@ -713,7 +737,7 @@ pkg_downgrade() {
         local installed_pkgs=()
         while IFS= read -r package; do
             installed_pkgs+=("$package")
-        done < <("$YUMDNFCMD" list installed | awk '/@brew-'${TASK_ID}'/ {print $1}')
+        done < <(yum_list_installed_from_brew)
         "$YUMDNFCMD" -y downgrade "$name" "${installed_pkgs[@]}"
     else
         "$YUMDNFCMD" -y downgrade "$ALLOWERASING" "$name"
@@ -924,14 +948,20 @@ case $TEST in
         else
             pkg_downgrade_if_present "$NEVRA"
         fi
-        pkg_install_if_absent "$old_nevra" || {
-            ret=$?
-            if [ "$ret" -eq $EXIT_CODE_WARN ]; then
-                exit $EXIT_CODE_WARN
-            fi
+        ret=0
+        pkg_install_if_absent "$old_nevra" || ret=$?
+        if [[ "$ret" -ne 0 && "$ret" -ne $EXIT_CODE_WARN && "$YUMDNFCMD" == "yum" ]] \
+            && yum3_downgrade_brew_pkgs "$old_nevra"; then
+            echo "Retrying to install $old_nevra."
+            ret=0
+            pkg_install_if_absent "$old_nevra" || ret=$?
+        fi
+        if [ "$ret" -eq $EXIT_CODE_WARN ]; then
+            exit $EXIT_CODE_WARN
+        elif [ "$ret" -ne 0 ]; then
             echo "Failed to install $old_nevra. Skipping test."
             exit $EXIT_CODE_SKIP
-        }
+        fi
         # At this point pkg is installed, but can be many installonlypkg(foo) packages
         pkg_remove_any_newer "$NEVRA"
         msg_run "update" "$NEVRA"
