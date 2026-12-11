@@ -272,14 +272,18 @@ yum3_remove_conflicting() {
     local pkg_name conflicting_po installed installed_srpm
     # yum 3 reports a conflict as: Error: NAME conflicts with [EPOCH:]NAME-VERSION-RELEASE.ARCH
     # One of the two packages is installed, the other one must be NEVRA.
+    # yum may report an update of the installed package it tried to resolve
+    # the conflict with, so look the installed package up by its name.
     while read -r pkg_name conflicting_po; do
-        # rpm -q does not accept an epoch in front of the NVRA
+        # Drop the epoch to compare with the NVRA
         conflicting_po="${conflicting_po#*:}"
-        if [[ "$pkg_name" == "$tested_name" ]] && pkg_is_present "$conflicting_po"; then
-            installed="$conflicting_po"
-        elif [[ "$conflicting_po" == "$tested_nvra" ]] && pkg_is_present "$pkg_name"; then
+        installed=
+        if [[ "$pkg_name" == "$tested_name" ]]; then
+            installed="$(from_nevra "$conflicting_po" "name")"
+        elif [[ "$conflicting_po" == "$tested_nvra" ]]; then
             installed="$pkg_name"
-        else
+        fi
+        if [[ -z "$installed" ]] || ! pkg_is_present "$installed"; then
             echo "Not resolving the conflict of $pkg_name with $conflicting_po, it is not between $nevra and an installed package."
             unresolved="yes"
             continue
