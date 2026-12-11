@@ -234,11 +234,21 @@ EOF
     "$YUMDNFCMD" module provides "$name" || :
 }
 
+# Print the name of a source package from its source RPM file name.
+# Input: foo-bar-1.0-1.el7.src.rpm, output: foo-bar
+srpm_to_name() {
+    local srpm="$1" && shift
+    srpm="${srpm%.src.rpm}"
+    srpm="${srpm%-*}"
+    echo "${srpm%-*}"
+}
+
 # yum 3 has no --allowerasing, so the sub-packages of a build which conflict
 # with each other (e.g. php-mysql and php-mysqlnd) cannot be installed for
 # testing one after another. Remove the installed packages which yum reported
 # as conflicting with NEVRA itself (not with its dependencies), but only those
-# built from the same source RPM as NEVRA. Any other conflict still fails.
+# built from the same source package as NEVRA. They can be from an older build,
+# e.g. left installed by the downgrade test. Any other conflict still fails.
 # Usage: yum3_remove_conflicting NEVRA YUM_LOG
 # Returns 1 if no conflicting installed package was removed, which is also
 # the case if any of the conflicts cannot be resolved this way.
@@ -255,6 +265,8 @@ yum3_remove_conflicting() {
         echo "Cannot find the source RPM of $nevra. Not removing conflicting packages."
         return 1
     fi
+    local srpm_name
+    srpm_name="$(srpm_to_name "$srpm")"
     local to_remove=()
     local unresolved=
     local pkg_name conflicting_po installed installed_srpm
@@ -273,7 +285,7 @@ yum3_remove_conflicting() {
             continue
         fi
         installed_srpm="$(rpm -q --qf '%{SOURCERPM}\n' "$installed" | sed -n -e '1p')"
-        if [ "$installed_srpm" != "$srpm" ]; then
+        if [ "$(srpm_to_name "$installed_srpm")" != "$srpm_name" ]; then
             echo "Not removing $installed (built from $installed_srpm) conflicting with $nevra (built from $srpm)."
             unresolved="yes"
             continue
@@ -283,7 +295,7 @@ yum3_remove_conflicting() {
     if [[ -n "$unresolved" || ${#to_remove[@]} -eq 0 ]]; then
         return 1
     fi
-    echo "$YUMDNFCMD has no --allowerasing. Removing installed packages built from $srpm"
+    echo "$YUMDNFCMD has no --allowerasing. Removing installed packages built from the $srpm_name source package"
     echo "which conflict with $nevra: ${to_remove[*]}"
     "$YUMDNFCMD" -y remove "${to_remove[@]}" || return 1
 }
