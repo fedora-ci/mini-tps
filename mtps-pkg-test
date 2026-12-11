@@ -350,10 +350,11 @@ pkg_install_if_absent() {
         return 0
     fi
     # On yum 3, sub-packages left installed by the previous tests may conflict
-    # with the package under test. Only handle that when installing the package
-    # under test, not its older version (preparing the update test).
+    # with the package under test. Handle that when installing the package
+    # under test or its older version (preparing the update test), but not
+    # in the update itself, where a conflict is a real upgrade problem.
     local remove_conflicting=
-    if [[ "$nevra" == "$NEVRA" && "${YUM_VERSION:0:1}" == "3" ]]; then
+    if [[ "$name" == "$(from_nevra "$NEVRA" "name")" && "${YUM_VERSION:0:1}" == "3" ]]; then
         remove_conflicting="yes"
     fi
     local ret=0
