@@ -234,11 +234,21 @@ EOF
     "$YUMDNFCMD" module provides "$name" || :
 }
 
+# Print the name of a source package from its source RPM file name.
+# Input: foo-bar-1.0-1.el7.src.rpm, output: foo-bar
+srpm_to_name() {
+    local srpm="$1" && shift
+    srpm="${srpm%.src.rpm}"
+    srpm="${srpm%-*}"
+    echo "${srpm%-*}"
+}
+
 # yum 3 has no --allowerasing, so the sub-packages of a build which conflict
 # with each other (e.g. php-mysql and php-mysqlnd) cannot be installed for
 # testing one after another. Remove the installed packages which yum reported
 # as conflicting with NEVRA itself (not with its dependencies), but only those
-# built from the same source RPM as NEVRA. Any other conflict still fails.
+# built from the same source package as NEVRA. They can be from an older build,
+# e.g. left installed by the downgrade test. Any other conflict still fails.
 # Usage: yum3_remove_conflicting NEVRA YUM_LOG
 # Returns 1 if no conflicting installed package was removed, which is also
 # the case if any of the conflicts cannot be resolved this way.
@@ -255,25 +265,31 @@ yum3_remove_conflicting() {
         echo "Cannot find the source RPM of $nevra. Not removing conflicting packages."
         return 1
     fi
+    local srpm_name
+    srpm_name="$(srpm_to_name "$srpm")"
     local to_remove=()
     local unresolved=
     local pkg_name conflicting_po installed installed_srpm
     # yum 3 reports a conflict as: Error: NAME conflicts with [EPOCH:]NAME-VERSION-RELEASE.ARCH
     # One of the two packages is installed, the other one must be NEVRA.
+    # yum may report an update of the installed package it tried to resolve
+    # the conflict with, so look the installed package up by its name.
     while read -r pkg_name conflicting_po; do
-        # rpm -q does not accept an epoch in front of the NVRA
+        # Drop the epoch to compare with the NVRA
         conflicting_po="${conflicting_po#*:}"
-        if [[ "$pkg_name" == "$tested_name" ]] && pkg_is_present "$conflicting_po"; then
-            installed="$conflicting_po"
-        elif [[ "$conflicting_po" == "$tested_nvra" ]] && pkg_is_present "$pkg_name"; then
+        installed=
+        if [[ "$pkg_name" == "$tested_name" ]]; then
+            installed="$(from_nevra "$conflicting_po" "name")"
+        elif [[ "$conflicting_po" == "$tested_nvra" ]]; then
             installed="$pkg_name"
-        else
+        fi
+        if [[ -z "$installed" ]] || ! pkg_is_present "$installed"; then
             echo "Not resolving the conflict of $pkg_name with $conflicting_po, it is not between $nevra and an installed package."
             unresolved="yes"
             continue
         fi
         installed_srpm="$(rpm -q --qf '%{SOURCERPM}\n' "$installed" | sed -n -e '1p')"
-        if [ "$installed_srpm" != "$srpm" ]; then
+        if [ "$(srpm_to_name "$installed_srpm")" != "$srpm_name" ]; then
             echo "Not removing $installed (built from $installed_srpm) conflicting with $nevra (built from $srpm)."
             unresolved="yes"
             continue
@@ -283,7 +299,7 @@ yum3_remove_conflicting() {
     if [[ -n "$unresolved" || ${#to_remove[@]} -eq 0 ]]; then
         return 1
     fi
-    echo "$YUMDNFCMD has no --allowerasing. Removing installed packages built from $srpm"
+    echo "$YUMDNFCMD has no --allowerasing. Removing installed packages built from the $srpm_name source package"
     echo "which conflict with $nevra: ${to_remove[*]}"
     "$YUMDNFCMD" -y remove "${to_remove[@]}" || return 1
 }
@@ -334,10 +350,11 @@ pkg_install_if_absent() {
         return 0
     fi
     # On yum 3, sub-packages left installed by the previous tests may conflict
-    # with the package under test. Only handle that when installing the package
-    # under test, not its older version (preparing the update test).
+    # with the package under test. Handle that when installing the package
+    # under test or its older version (preparing the update test), but not
+    # in the update itself, where a conflict is a real upgrade problem.
     local remove_conflicting=
-    if [[ "$nevra" == "$NEVRA" && "${YUM_VERSION:0:1}" == "3" ]]; then
+    if [[ "$name" == "$(from_nevra "$NEVRA" "name")" && "${YUM_VERSION:0:1}" == "3" ]]; then
         remove_conflicting="yes"
     fi
     local ret=0
